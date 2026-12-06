@@ -72,9 +72,13 @@ const translate = ns => (key, vars) => {
 }
 
 // The shell's `chat` and `common` namespaces supply the shared strings the usage
-// pill reuses: `chat` carries the usage labels and cache-hit phrasing, `common`
-// the K/M compaction and digit grouping. Only the keys the plugin asks for are
-// stubbed; a missing one is reported like any other.
+// pill reuses: `chat` carries the usage labels, the cache-hit phrasing AND
+// number.groupSeparator, while `common` only has the K/M compaction. That split
+// is not cosmetic — an earlier version of this stub put groupSeparator under
+// `common` and the suite stayed green while the real dialog rendered
+// "657number.groupSeparator330". Keep these in the same namespace the shipped
+// bundles use. Only the keys the plugin asks for are stubbed; a missing one is
+// reported like any other.
 dictionaries.chat = {
   zh: {
     'stats.cacheHit': '缓存命中 {percent}%',
@@ -84,11 +88,11 @@ dictionaries.chat = {
     'message.turnUsage.cacheRead': '缓存读取',
     'message.turnUsage.cacheWrite': '缓存写入',
     'message.turnUsage.output': '输出',
+    'number.groupSeparator': ',',
   },
 }
 dictionaries.common = {
   zh: {
-    'number.groupSeparator': ',',
     'number.thousand': '{value}K',
     'number.million': '{value}M',
   },
@@ -342,6 +346,11 @@ if (usageEntry === undefined) {
     if (dialogHtml.includes(needle)) console.log(`ok   dialog contains ${needle}`)
     else { failures += 1; console.error(`FAIL dialog missing ${needle}`) }
   }
+  // Regression: an unresolved locale key must never reach the dialog. Asking the
+  // wrong namespace used to render "657number.groupSeparator330" in the header.
+  if (!dialogHtml.includes('number.groupSeparator') && !dialogHtml.includes('number.')) {
+    console.log('ok   dialog leaks no raw locale keys')
+  } else { failures += 1; console.error(`FAIL dialog leaked a raw locale key: ${dialogHtml.match(/[\w.]*number\.[\w.]*/)}`) }
   // The CNY line is what this fork adds; it must follow the output row.
   const outputAt = dialogHtml.indexOf('输出')
   const costAt = dialogHtml.indexOf('预估花费')

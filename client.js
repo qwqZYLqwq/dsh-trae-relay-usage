@@ -269,11 +269,19 @@ window.__ModuleLoader__.load({
       return commonT('number.million', { value: scaled(value / 1e6) })
     }
 
-    function formatExactTokens(value, commonT) {
+    /**
+     * Grouped digits, e.g. 657,330. The separator lives in the `chat` namespace
+     * only: `common` carries number.thousand/number.million but NOT
+     * number.groupSeparator, so asking `common` renders the raw key
+     * ("657number.groupSeparator330"). Fall back to a comma if a locale is
+     * missing it, rather than leaking the key into the dialog.
+     */
+    function formatExactTokens(value, chatT) {
       const digits = String(value)
       const groups = []
       for (let end = digits.length; end > 0; end -= 3) groups.unshift(digits.slice(Math.max(0, end - 3), end))
-      return groups.join(commonT('number.groupSeparator'))
+      const separator = chatT('number.groupSeparator')
+      return groups.join(separator === 'number.groupSeparator' ? ',' : separator)
     }
 
     function billedInput(usage) {
@@ -479,17 +487,17 @@ window.__ModuleLoader__.load({
       },
         h('div', { className: 'dtr-usage-title' },
           h('span', { className: 'dtr-usage-titleLabel' }, h(DatabaseIcon), t('usage.title')),
-          h('span', { className: 'dtr-usage-titleValue' }, chatT('message.turnUsage.count', { count: formatExactTokens(total, commonT) }))),
+          h('span', { className: 'dtr-usage-titleValue' }, chatT('message.turnUsage.count', { count: formatExactTokens(total, chatT) }))),
         h('div', { className: 'dtr-usage-rule', 'aria-hidden': true }),
         h('dl', { className: 'dtr-usage-details' },
           hit === null ? null : h(UsageRow, { label: chatT('message.turnUsage.cacheHit'), value: `${hit}%` }),
-          h(UsageRow, { label: chatT('message.turnUsage.input'), value: chatT('message.turnUsage.count', { count: formatExactTokens(usage.uncachedInputTokens, commonT) }) }),
-          h(UsageRow, { label: chatT('message.turnUsage.cacheRead'), value: chatT('message.turnUsage.count', { count: formatExactTokens(usage.cacheReadTokens, commonT) }) }),
+          h(UsageRow, { label: chatT('message.turnUsage.input'), value: chatT('message.turnUsage.count', { count: formatExactTokens(usage.uncachedInputTokens, chatT) }) }),
+          h(UsageRow, { label: chatT('message.turnUsage.cacheRead'), value: chatT('message.turnUsage.count', { count: formatExactTokens(usage.cacheReadTokens, chatT) }) }),
           Number(usage.cacheWriteTokens) === 0 ? null : h(UsageRow, {
             label: chatT('message.turnUsage.cacheWrite'),
-            value: chatT('message.turnUsage.count', { count: formatExactTokens(usage.cacheWriteTokens, commonT) }),
+            value: chatT('message.turnUsage.count', { count: formatExactTokens(usage.cacheWriteTokens, chatT) }),
           }),
-          h(UsageRow, { label: chatT('message.turnUsage.output'), value: chatT('message.turnUsage.count', { count: formatExactTokens(output, commonT) }) }),
+          h(UsageRow, { label: chatT('message.turnUsage.output'), value: chatT('message.turnUsage.count', { count: formatExactTokens(output, chatT) }) }),
           h(UsageRow, { label: t('usage.cost'), value: formatMoney(cost), tone: 'cost' }),
           h(UsageRow, { label: '', value: t('usage.costNote'), tone: 'note' })))
     }
