@@ -260,6 +260,38 @@ attempt('header action', () => renderToStaticMarkup(React.createElement(registra
 attempt('sidebar action wide', () => renderToStaticMarkup(React.createElement(registrations.find(entry => entry.meta.name === 'sidebar.footer.action').component, { wide: true })))
 attempt('sidebar action rail', () => renderToStaticMarkup(React.createElement(registrations.find(entry => entry.meta.name === 'sidebar.footer.action').component, { wide: false })))
 
+// Regression: a throwing slot registration used to abort the whole web boot
+// ("应用无法启动或已意外停止"), because the shell treats a failed required entry as a
+// boot failure. `apply` must swallow registration errors, log them, and finish.
+{
+  const contained = []
+  const originalError = console.error
+  console.error = (...args) => contained.push(args.join(' '))
+  let threw = null
+  try {
+    loaded.mod.apply({
+      locale: {
+        bind: translate,
+        register(ns, dicts) { dictionaries[ns] = dicts },
+        getLocale: () => ({ active: 'zh-CN', locales: ['zh-CN'], revision: 1 }),
+      },
+      slots: {
+        inject(_name, fn) { fn() },
+        register() { throw new Error('list slot "conversation.composer.dock" already has an entry with id "usage" at priority 0') },
+      },
+      get(name) { return name === 'configForms' ? configForms : undefined },
+      effect(fn) { fn() },
+    })
+  } catch (error) {
+    threw = error
+  } finally {
+    console.error = originalError
+  }
+  const okGuard = threw === null && contained.length === 3
+  if (!okGuard) failures += 1
+  console.log(`${okGuard ? 'ok  ' : 'FAIL'} registration failure is contained (propagated=${threw === null ? 'no' : threw.message}, contained=${contained.length}/3)`)
+}
+
 // ── composer usage pill (replaces the shell's `usage` cell) ─────────────────
 const usageEntry = registrations.find(entry => entry.meta.name === 'conversation.composer.dock')
 if (usageEntry === undefined) {
@@ -269,7 +301,14 @@ if (usageEntry === undefined) {
   const meta = usageEntry.meta
   const okMeta = meta.id === 'usage' && meta.order === 1
   if (!okMeta) failures += 1
-  console.log(`${okMeta ? 'ok  ' : 'FAIL'} composer cell id=${meta.id} order=${meta.order} (must replace the shipped "usage" cell)`)
+  console.log(`${okMeta ? 'ok  ' : 'FAIL'} composer cell id=${meta.id} order=${meta.order} (must target the shipped "usage" cell)`)
+  // A duplicate id at the SAME priority is a hard registration error, and since
+  // the shipped entry is required that error aborts the whole web boot (seen as
+  // "应用无法启动或已意外停止"). Taking the cell needs a DIFFERENT priority: the
+  // lowest renders, the rest are shadowed. Guard the negative value here.
+  const okPriority = meta.priority === -1
+  if (!okPriority) failures += 1
+  console.log(`${okPriority ? 'ok  ' : 'FAIL'} composer cell priority=${meta.priority} (must be below the shipped 0 to shadow it, not collide with it)`)
 
   // The pill reads the shell's `tokenUsage` projection through a slot prop hook.
   const projection = { uncachedInputTokens: 1176232, cacheReadTokens: 105476224, cacheWriteTokens: 0, outputTokens: 227908 }

@@ -951,21 +951,34 @@ window.__ModuleLoader__.load({
         return () => style.remove()
       }, 'trae-relay-usage: styles')
 
-      ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
+      // A slot registration that throws is not local damage: the shell treats a
+      // failed required entry as a boot failure and refuses to start ("应用无法启动
+      // 或已意外停止"). Every registration therefore goes through `guard`, which
+      // logs and skips instead of propagating. The composer cell is the risky one
+      // because it reuses a shipped id; the other two only add their own.
+      const guard = (what, run) => {
+        try {
+          run()
+        } catch (error) {
+          console.error(`[trae-relay-usage] ${what} not registered:`, error)
+        }
+      }
+
+      guard('session header action', () => ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
         name: 'conversation.session.header.actions',
         id: 'trae-relay-usage',
         order: 22,
         label: () => t('title'),
         locale: NS,
-      }, props => h(HeaderAction, { ...props, t })))
+      }, props => h(HeaderAction, { ...props, t }))))
 
-      ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
+      guard('sidebar footer action', () => ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
         name: 'sidebar.footer.action',
         id: 'trae-relay-usage',
         order: 18,
         label: () => t('title'),
         locale: NS,
-      }, props => h(SidebarAction, { ...props, t })))
+      }, props => h(SidebarAction, { ...props, t }))))
 
       // Replacing the shipped `usage` cell: same id, so this lands in that slot
       // rather than beside it. `chatT` reuses the shell's own strings (labels,
@@ -973,12 +986,18 @@ window.__ModuleLoader__.load({
       // like the one it replaces.
       const chatT = ctx.locale.bind('chat')
       const commonT = ctx.locale.bind('common')
-      ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+      // A duplicate id at the SAME priority is a hard registration error, and
+      // because the shipped entry is required that error aborts the whole web
+      // boot. The documented way to take a cell is a different priority: the
+      // lowest one renders and the higher ones are shadowed. Negative, so this
+      // wins over the shipped entry at priority 0.
+      guard('composer usage cell', () => ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
         name: 'conversation.composer.dock',
         id: 'usage',
         order: 1,
+        priority: -1,
         locale: NS,
-      }, props => h(UsagePill, { ...props, t, chatT, commonT, configForms: ctx.get('configForms') })))
+      }, props => h(UsagePill, { ...props, t, chatT, commonT, configForms: ctx.get('configForms') }))))
     }
 
     exports.apply = apply
