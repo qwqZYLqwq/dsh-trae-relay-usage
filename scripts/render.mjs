@@ -71,6 +71,50 @@ const translate = ns => (key, vars) => {
   return vars === undefined ? value : value.replace(/\{(\w+)\}/g, (_, name) => String(vars[name] ?? `{${name}}`))
 }
 
+// The shell's `chat` and `common` namespaces supply the shared strings the usage
+// pill reuses: `chat` carries the usage labels and cache-hit phrasing, `common`
+// the K/M compaction and digit grouping. Only the keys the plugin asks for are
+// stubbed; a missing one is reported like any other.
+dictionaries.chat = {
+  zh: {
+    'stats.cacheHit': '缓存命中 {percent}%',
+    'message.turnUsage.count': '{count} tok',
+    'message.turnUsage.cacheHit': '缓存命中',
+    'message.turnUsage.input': '未缓存输入',
+    'message.turnUsage.cacheRead': '缓存读取',
+    'message.turnUsage.cacheWrite': '缓存写入',
+    'message.turnUsage.output': '输出',
+  },
+}
+dictionaries.common = {
+  zh: {
+    'number.groupSeparator': ',',
+    'number.thousand': '{value}K',
+    'number.million': '{value}M',
+  },
+}
+
+/** Stand-in for the shell's `ui-chat` config form the pill reads its mode from. */
+function makeConfigForms(mode) {
+  let current = { value: { performanceUsage: mode } }
+  const listeners = new Set()
+  const form = {
+    getSnapshot: () => current,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+  }
+  return {
+    get: name => (name === 'ui-chat' ? form : undefined),
+    setMode(next) {
+      current = { value: { performanceUsage: next } }
+      for (const listener of listeners) listener()
+    },
+  }
+}
+const configForms = makeConfigForms('detailed')
+
 loaded.mod.apply({
   locale: {
     bind: translate,
@@ -81,6 +125,7 @@ loaded.mod.apply({
     inject(_name, fn) { fn() },
     register(meta, component) { registrations.push({ meta, component }) },
   },
+  get(name) { return name === 'configForms' ? configForms : undefined },
   effect(fn) { fn() },
 })
 
@@ -214,6 +259,97 @@ attempt('failed / Panel', () => renderToStaticMarkup(React.createElement(test.Pa
 attempt('header action', () => renderToStaticMarkup(React.createElement(registrations.find(entry => entry.meta.name === 'conversation.session.header.actions').component, {})))
 attempt('sidebar action wide', () => renderToStaticMarkup(React.createElement(registrations.find(entry => entry.meta.name === 'sidebar.footer.action').component, { wide: true })))
 attempt('sidebar action rail', () => renderToStaticMarkup(React.createElement(registrations.find(entry => entry.meta.name === 'sidebar.footer.action').component, { wide: false })))
+
+// ── composer usage pill (replaces the shell's `usage` cell) ─────────────────
+const usageEntry = registrations.find(entry => entry.meta.name === 'conversation.composer.dock')
+if (usageEntry === undefined) {
+  failures += 1
+  console.error('FAIL composer usage pill not registered')
+} else {
+  const meta = usageEntry.meta
+  const okMeta = meta.id === 'usage' && meta.order === 1
+  if (!okMeta) failures += 1
+  console.log(`${okMeta ? 'ok  ' : 'FAIL'} composer cell id=${meta.id} order=${meta.order} (must replace the shipped "usage" cell)`)
+
+  // The pill reads the shell's `tokenUsage` projection through a slot prop hook.
+  const projection = { uncachedInputTokens: 1176232, cacheReadTokens: 105476224, cacheWriteTokens: 0, outputTokens: 227908 }
+  const renderPill = (overrides = {}) => {
+    const props = {
+      useProjection: key => (key === 'tokenUsage' ? projection : undefined),
+      ...overrides,
+    }
+    return renderToStaticMarkup(React.createElement(usageEntry.component, props))
+  }
+
+  const detailed = attempt('composer usage pill / detailed', () => renderPill())
+  for (const needle of ['107M tok', '99%', '缓存命中']) {
+    if (detailed.includes(needle)) console.log(`ok   detailed pill contains ${needle}`)
+    else { failures += 1; console.error(`FAIL detailed pill missing ${needle}`) }
+  }
+
+  // The dialog body is split out because the portal only exists while open.
+  const dialogHtml = attempt('composer usage dialog', () => renderToStaticMarkup(
+    React.createElement(loaded.mod.__test.UsageDialog, {
+      usage: projection,
+      total: 1176232 + 105476224 + 227908,
+      output: projection.outputTokens,
+      hit: loaded.mod.__test.cacheHitPercent(projection),
+      cost: loaded.mod.__test.pillCost(projection, new Date('2026-11-15T10:00:00')),
+      t: translate('trae-relay'),
+      chatT: translate('chat'),
+      commonT: translate('common'),
+    })))
+  for (const needle of ['106,880,364', '缓存命中', '未缓存输入', '缓存读取', '输出', '预估花费', '按 DeepSeek 官方刊例价换算', '¥']) {
+    if (dialogHtml.includes(needle)) console.log(`ok   dialog contains ${needle}`)
+    else { failures += 1; console.error(`FAIL dialog missing ${needle}`) }
+  }
+  // The CNY line is what this fork adds; it must follow the output row.
+  const outputAt = dialogHtml.indexOf('输出')
+  const costAt = dialogHtml.indexOf('预估花费')
+  if (outputAt >= 0 && costAt > outputAt) console.log('ok   cost row sits after the token rows')
+  else { failures += 1; console.error('FAIL cost row is not after the token rows') }
+
+  configForms.setMode('compact')
+  const compact = attempt('composer usage pill / compact', () => renderPill())
+  if (compact.includes('99%') && !compact.includes('106,880,364')) console.log('ok   compact pill shows only the cache-hit reading')
+  else { failures += 1; console.error(`FAIL compact pill: ${compact.slice(0, 160)}`) }
+  configForms.setMode('detailed')
+
+  // Empty usage must render nothing rather than a zeroed pill.
+  const empty = renderToStaticMarkup(React.createElement(usageEntry.component, {
+    useProjection: () => ({ uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 }),
+  }))
+  if (empty === '') console.log('ok   pill renders nothing without usage')
+  else { failures += 1; console.error(`FAIL empty pill rendered ${empty.slice(0, 120)}`) }
+
+  // Cost math against the published deepseek-flash list price.
+  const offPeak = new Date('2026-11-15T10:00:00')
+  const peak = new Date('2026-11-16T10:00:00')
+  const costCases = [
+    ['off-peak: 1M miss + 1M out', { uncachedInputTokens: 1_000_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1_000_000 }, offPeak, 5],
+    ['peak: 1M miss + 1M out', { uncachedInputTokens: 1_000_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1_000_000 }, peak, 10],
+    ['off-peak: 1M cache read only', { uncachedInputTokens: 0, cacheReadTokens: 1_000_000, cacheWriteTokens: 0, outputTokens: 0 }, offPeak, 0.02],
+    ['peak: 1M cache read only', { uncachedInputTokens: 0, cacheReadTokens: 1_000_000, cacheWriteTokens: 0, outputTokens: 0 }, peak, 0.04],
+    ['off-peak: 1M cache write only', { uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 1_000_000, outputTokens: 0 }, offPeak, 0.02],
+    ['weekend is off-peak', { uncachedInputTokens: 1_000_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 }, new Date('2026-11-15T10:00:00'), 1],
+  ]
+  for (const [label, view, date, expected] of costCases) {
+    const actual = test.pillCost(view, date)
+    const ok = Math.abs(actual - expected) < 1e-12
+    if (!ok) failures += 1
+    console.log(`${ok ? 'ok  ' : 'FAIL'} pillCost ${label} = ${actual}${ok ? '' : ` (expected ${expected})`}`)
+  }
+  const peakCases = [
+    ['2026-11-16T09:30:00', true], ['2026-11-16T11:59:00', true], ['2026-11-16T12:00:00', false],
+    ['2026-11-16T14:00:00', true], ['2026-11-16T18:00:00', false],
+    ['2026-11-15T10:00:00', false], ['2026-11-14T10:00:00', false],
+  ]
+  for (const [iso, expected] of peakCases) {
+    const actual = test.pillIsPeak(new Date(iso))
+    if (actual !== expected) failures += 1
+    console.log(`${actual === expected ? 'ok  ' : 'FAIL'} pillIsPeak(${iso}) = ${actual}`)
+  }
+}
 
 // ── formatting rules, mirrored from the relay's own C++ ─────────────────────
 const formatCases = [

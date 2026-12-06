@@ -12,6 +12,10 @@
  * All three are read by this plugin's host half, so the page needs no key and no
  * cross-origin access of its own.
  *
+ * It also takes over the composer's built-in token-usage pill
+ * (`conversation.composer.dock`, id `usage`) so its dialog can carry a CNY line:
+ * reusing a shipped id replaces that cell rather than adding a second pill.
+ *
  * Hand-written ModuleLoader bundle: no build step, no dependency beyond the
  * `react` / `react-dom` the shell already provides.
  */
@@ -22,12 +26,12 @@ window.__ModuleLoader__.load({
     const exports = module.exports
     const React = require('react')
     const ReactDOM = require('react-dom')
-    const { createElement: h, Fragment, useState, useEffect, useCallback } = React
+    const { createElement: h, Fragment, useState, useEffect, useCallback, useId, useRef } = React
 
     const NS = 'trae-relay'
     const API = '/trae-relay/api/state'
     const POLL_MS = 20000
-    const inject = ['slots', 'locale']
+    const inject = ['slots', 'locale', 'configForms']
 
     // ── copy ────────────────────────────────────────────────────────────────
     const DICT = {
@@ -88,6 +92,9 @@ window.__ModuleLoader__.load({
         files: '账本文件',
         aria: 'Trae Relay 用量',
         close: '关闭',
+        'usage.title': 'Token 用量',
+        'usage.cost': '预估花费',
+        'usage.costNote': '按 DeepSeek 官方刊例价换算',
       },
       en: {
         'meta.title': 'Trae Relay Usage',
@@ -146,6 +153,9 @@ window.__ModuleLoader__.load({
         files: 'Ledger files',
         aria: 'Trae Relay usage',
         close: 'Close',
+        'usage.title': 'Token usage',
+        'usage.cost': 'Est. cost',
+        'usage.costNote': 'At DeepSeek list price',
       },
     }
 
@@ -213,6 +223,275 @@ window.__ModuleLoader__.load({
       const cache = Number(bucket?.cache) || 0
       if (input <= 0) return '--'
       return `${Math.round((cache / input) * 100)}%`
+    }
+
+    // ── composer token-usage pill ───────────────────────────────────────────
+    // The shell ships a `usage` pill in `conversation.composer.dock`. Reusing its
+    // id replaces that cell, which is the only way to add a row inside its
+    // dialog — a separate pill would sit beside it, not inside.
+    //
+    // The pill reads the shell's own `tokenUsage` projection (durable, provider
+    // reported), so the numbers match the shipped one exactly; only the extra
+    // CNY row is ours. Rates mirror the host half's PRICING table.
+    const PILL_PRICING = {
+      peak: { cacheHit: 0.04, cacheMiss: 2, output: 8 },
+      offPeak: { cacheHit: 0.02, cacheMiss: 1, output: 4 },
+      peakHours: [[9, 12], [14, 18]],
+    }
+
+    /** Beijing-time peak test; weekends bill off-peak. Holidays stay with the host. */
+    function pillIsPeak(date) {
+      const shifted = new Date(date.getTime() + 8 * 3600_000)
+      const weekday = shifted.getUTCDay()
+      if (weekday === 0 || weekday === 6) return false
+      const hour = shifted.getUTCHours()
+      return PILL_PRICING.peakHours.some(([from, to]) => hour >= from && hour < to)
+    }
+
+    /**
+     * Cost of one `tokenUsage` view in CNY. The view's `uncachedInputTokens` is
+     * already the cache-miss share, so no subtraction is needed here.
+     */
+    function pillCost(usage, date) {
+      const rate = pillIsPeak(date) ? PILL_PRICING.peak : PILL_PRICING.offPeak
+      const input = Number(usage?.uncachedInputTokens) || 0
+      const cacheRead = Number(usage?.cacheReadTokens) || 0
+      const cacheWrite = Number(usage?.cacheWriteTokens) || 0
+      const output = Number(usage?.outputTokens) || 0
+      return (input * rate.cacheMiss + (cacheRead + cacheWrite) * rate.cacheHit + output * rate.output) / 1_000_000
+    }
+
+    /** Same compaction the shell's pill uses, so both read identically. */
+    function formatTokenCount(value, commonT) {
+      const scaled = candidate => candidate >= 100 ? String(Math.round(candidate)) : String(Math.round(candidate * 10) / 10)
+      if (value < 1e3) return String(value)
+      if (value < 1e6) return commonT('number.thousand', { value: scaled(value / 1e3) })
+      return commonT('number.million', { value: scaled(value / 1e6) })
+    }
+
+    function formatExactTokens(value, commonT) {
+      const digits = String(value)
+      const groups = []
+      for (let end = digits.length; end > 0; end -= 3) groups.unshift(digits.slice(Math.max(0, end - 3), end))
+      return groups.join(commonT('number.groupSeparator'))
+    }
+
+    function billedInput(usage) {
+      return (Number(usage?.uncachedInputTokens) || 0) + (Number(usage?.cacheReadTokens) || 0) + (Number(usage?.cacheWriteTokens) || 0)
+    }
+
+    /**
+     * Cache-hit percentage, copied from the shipped pill so both read the same.
+     *
+     * It is not a plain round: when the true share rounds up to 100 the shell
+     * prints `99.9…` with enough nines to stay distinguishable from a perfect
+     * hit, because "100%" would misreport a request that did miss some input.
+     */
+    function roundedPercentUnits(cacheReadTokens, denominator, decimalPlaces) {
+      const scale = (decimalPlaces === 0 ? 1 : 10) * 100
+      const doubledScale = scale * 2
+      const denominatorQuotient = Math.floor(denominator / doubledScale)
+      const denominatorRemainder = denominator % doubledScale
+      let lower = 0
+      let upper = scale
+      while (lower < upper) {
+        const candidate = Math.floor((lower + upper + 1) / 2)
+        const factor = candidate * 2 - 1
+        if (cacheReadTokens >= factor * denominatorQuotient + Math.ceil((factor * denominatorRemainder) / doubledScale)) lower = candidate
+        else upper = candidate - 1
+      }
+      return lower
+    }
+
+    function displayPercentUnits(units, decimalPlaces) {
+      if (decimalPlaces === 0) return String(units)
+      const whole = Math.floor(units / 10)
+      const tenths = units % 10
+      return tenths === 0 ? String(whole) : `${whole}.${tenths}`
+    }
+
+    function cacheHitPercent(usage, decimalPlaces = 0) {
+      const denominator = billedInput(usage)
+      const cacheReadTokens = Number(usage?.cacheReadTokens) || 0
+      if (denominator === 0) return null
+      const missedInputTokens = denominator - cacheReadTokens
+      if (missedInputTokens === 0) return '100'
+      const roundedUnits = roundedPercentUnits(cacheReadTokens, denominator, decimalPlaces)
+      if (roundedUnits < (decimalPlaces === 0 ? 100 : 1e3)) return displayPercentUnits(roundedUnits, decimalPlaces)
+      let distinguishingPlaces = 1
+      let scaledDoubleGap = missedInputTokens * 200
+      const denominatorTens = Math.floor(denominator / 10)
+      while (scaledDoubleGap <= denominatorTens) {
+        scaledDoubleGap *= 10
+        distinguishingPlaces += 1
+      }
+      const denominatorOnes = denominator % 10
+      let roundedLoss = 5
+      for (let loss = 1; loss < 5; loss += 1) {
+        const factor = loss * 2 + 1
+        const threshold = factor * denominatorTens + Math.floor((factor * denominatorOnes) / 10)
+        if (scaledDoubleGap <= threshold) {
+          roundedLoss = loss
+          break
+        }
+      }
+      return `99.${'9'.repeat(distinguishingPlaces - 1)}${10 - roundedLoss}`
+    }
+
+    const DatabaseIcon = () => h('svg', {
+      viewBox: '0 0 16 16', width: 14, height: 14, fill: 'none',
+      stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round', strokeLinejoin: 'round',
+      'aria-hidden': true,
+    },
+      h('ellipse', { cx: 8, cy: 3.6, rx: 5, ry: 1.9 }),
+      h('path', { d: 'M3 3.6v8.8c0 1.05 2.24 1.9 5 1.9s5-.85 5-1.9V3.6' }),
+      h('path', { d: 'M3 8c0 1.05 2.24 1.9 5 1.9s5-.85 5-1.9' }))
+
+    /** Portal host for the dialog, mirroring the shipped dismissal behaviour. */
+    function useUsageDialog() {
+      const [open, setOpen] = useState(false)
+      const rootRef = useRef(null)
+      const panelRef = useRef(null)
+      const anchorName = `--dtr-stat-${String(useId()).replace(/:/g, '')}`
+      useEffect(() => {
+        if (!open) return
+        const onKeyDown = event => { if (event.key === 'Escape') setOpen(false) }
+        const onClick = event => {
+          const target = event.target
+          if (!(target instanceof Node)) return
+          if (rootRef.current?.contains(target) === true) return
+          if (panelRef.current?.contains(target) === true) return
+          setOpen(false)
+        }
+        document.addEventListener('keydown', onKeyDown)
+        document.addEventListener('click', onClick, true)
+        return () => {
+          document.removeEventListener('keydown', onKeyDown)
+          document.removeEventListener('click', onClick, true)
+        }
+      }, [open])
+      return { open, setOpen, rootRef, panelRef, anchorName }
+    }
+
+    /**
+     * The shell's "Performance & usage" setting decides whether the pill shows
+     * the compact cache-hit reading or the full dialog. The built-in pill gets it
+     * through a slot inject hook; a plugin cannot, so read the same config form
+     * (`ui-chat`) directly and fall back to the shipped default.
+     */
+    function usePerformanceMode(configForms) {
+      const form = configForms?.get?.('ui-chat')
+      const read = () => {
+        const value = form?.getSnapshot?.()?.value?.performanceUsage
+        return value === 'compact' || value === 'detailed' ? value : 'detailed'
+      }
+      const [mode, setMode] = useState(read)
+      useEffect(() => {
+        if (form === undefined) return
+        const unsubscribe = form.subscribe(() => setMode(read()))
+        setMode(read())
+        return () => unsubscribe()
+      }, [form])
+      return mode
+    }
+
+    function UsageRow(props) {
+      const { label, value, tone } = props
+      return h(Fragment, null,
+        h('dt', null, label),
+        h('dd', { className: tone === undefined ? undefined : `dtr-usage-${tone}` }, value))
+    }
+
+    function UsagePill(props) {
+      const { useProjection, t, chatT, commonT, configForms } = props
+      const mode = usePerformanceMode(configForms)
+      // `useProjection` is injected by the slot owner. Without it the pill cannot
+      // read usage, so render nothing rather than throwing — a throw here would
+      // take the whole registration chain down with it.
+      const usage = typeof useProjection === 'function' ? useProjection('tokenUsage') : undefined
+      const dialog = useUsageDialog()
+      const billed = billedInput(usage)
+      const output = Number(usage?.outputTokens) || 0
+      if (usage === undefined || (billed === 0 && output === 0)) return null
+
+      const hit = cacheHitPercent(usage)
+      const hitText = hit === null ? null : chatT('stats.cacheHit', { percent: hit })
+      if (mode === 'compact') {
+        return hitText === null ? null : h('span', { className: 'dtr-usage-anchor', 'data-composer-stat': 'usage' },
+          h('span', { className: 'dtr-usage-pill' },
+            h(DatabaseIcon),
+            h('span', { className: 'dtr-usage-label' }, hitText)))
+      }
+
+      const total = billed + output
+      const cost = pillCost(usage, new Date())
+      const label = hitText === null
+        ? chatT('message.turnUsage.count', { count: formatTokenCount(total, commonT) })
+        : h(Fragment, null,
+            chatT('message.turnUsage.count', { count: formatTokenCount(total, commonT) }),
+            h('span', { className: 'dtr-usage-sep', 'aria-hidden': true }, '·'),
+            hitText)
+      const tooltip = `${chatT('message.turnUsage.count', { count: formatTokenCount(total, commonT) })}${hitText === null ? '' : ` · ${hitText}`}`
+
+      return h('span', {
+        ref: dialog.rootRef,
+        style: { anchorName: dialog.anchorName },
+        className: 'dtr-usage-anchor',
+        'data-composer-stat': 'usage',
+      },
+        h('button', {
+          type: 'button',
+          className: 'dtr-usage-pill',
+          title: tooltip,
+          'aria-haspopup': 'dialog',
+          'aria-expanded': dialog.open,
+          'aria-label': tooltip,
+          onClick: () => dialog.setOpen(value => !value),
+        }, h(DatabaseIcon), h('span', { className: 'dtr-usage-label' }, label)),
+        dialog.open && ReactDOM.createPortal(
+          h(UsageDialog, {
+            usage,
+            total,
+            output,
+            hit,
+            cost,
+            t,
+            chatT,
+            commonT,
+            panelRef: dialog.panelRef,
+            anchorName: dialog.anchorName,
+          }),
+          document.body))
+    }
+
+    /**
+     * The dialog body, split out so it can be rendered on its own — the portal
+     * only exists while the pill is open, which static rendering never reaches.
+     */
+    function UsageDialog(props) {
+      const { usage, total, output, hit, cost, t, chatT, commonT, panelRef, anchorName } = props
+      return h('div', {
+        ref: panelRef,
+        className: 'dtr-usage-panel',
+        role: 'dialog',
+        'aria-label': t('usage.title'),
+        style: { positionAnchor: anchorName },
+      },
+        h('div', { className: 'dtr-usage-title' },
+          h('span', { className: 'dtr-usage-titleLabel' }, h(DatabaseIcon), t('usage.title')),
+          h('span', { className: 'dtr-usage-titleValue' }, chatT('message.turnUsage.count', { count: formatExactTokens(total, commonT) }))),
+        h('div', { className: 'dtr-usage-rule', 'aria-hidden': true }),
+        h('dl', { className: 'dtr-usage-details' },
+          hit === null ? null : h(UsageRow, { label: chatT('message.turnUsage.cacheHit'), value: `${hit}%` }),
+          h(UsageRow, { label: chatT('message.turnUsage.input'), value: chatT('message.turnUsage.count', { count: formatExactTokens(usage.uncachedInputTokens, commonT) }) }),
+          h(UsageRow, { label: chatT('message.turnUsage.cacheRead'), value: chatT('message.turnUsage.count', { count: formatExactTokens(usage.cacheReadTokens, commonT) }) }),
+          Number(usage.cacheWriteTokens) === 0 ? null : h(UsageRow, {
+            label: chatT('message.turnUsage.cacheWrite'),
+            value: chatT('message.turnUsage.count', { count: formatExactTokens(usage.cacheWriteTokens, commonT) }),
+          }),
+          h(UsageRow, { label: chatT('message.turnUsage.output'), value: chatT('message.turnUsage.count', { count: formatExactTokens(output, commonT) }) }),
+          h(UsageRow, { label: t('usage.cost'), value: formatMoney(cost), tone: 'cost' }),
+          h(UsageRow, { label: '', value: t('usage.costNote'), tone: 'note' })))
     }
 
     // ── data ────────────────────────────────────────────────────────────────
@@ -568,6 +847,24 @@ window.__ModuleLoader__.load({
 
     // ── styles ──────────────────────────────────────────────────────────────
     const CSS = `
+.dtr-usage-anchor{min-width:0;font-size:calc(var(--dsh-content-font-size-secondary,13px) - 1px);line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px));display:inline-flex}
+.dtr-usage-pill{box-sizing:border-box;border-radius:var(--dsw-radius-sm);max-width:100%;color:var(--dsw-alias-label-tertiary);font:inherit;font-variant-numeric:tabular-nums;line-height:inherit;white-space:nowrap;background:0 0;border:none;align-items:center;gap:6px;padding:1px 8px;display:inline-flex;cursor:pointer}
+.dtr-usage-pill svg{flex:none;width:14px;height:14px}
+.dtr-usage-pill[aria-expanded=true]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}
+.dtr-usage-pill:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}
+.dtr-usage-label{text-overflow:ellipsis;min-width:0;overflow:hidden;display:inline-flex;align-items:center}
+.dtr-usage-sep{color:var(--dsw-alias-separator-primary);margin:0 6px}
+.dtr-usage-panel{z-index:1100;box-sizing:border-box;border-radius:var(--dsw-radius-lg);background:var(--dsw-specific-menu);width:max-content;min-width:min(300px,100vw - 24px);max-width:min(440px,100vw - 24px);backdrop-filter:var(--dsw-menu-backdrop-filter);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent);color:var(--dsw-alias-label-secondary);cursor:default;max-height:calc(100dvh - 12px - max(12px, var(--dsh-frame-overlay-top,12px)));position-area:none;top:max(12px, var(--dsh-frame-overlay-top,12px));bottom:max(12px, calc(anchor(top) + 8px));left:max(12px, anchor(left));border:0;place-self:end start;height:fit-content;min-height:0;margin:0;padding:16px;font-size:12px;line-height:18px;position:fixed;right:12px;overflow:hidden auto}
+.dtr-usage-title{color:var(--dsw-alias-label-primary);justify-content:space-between;gap:16px;margin-bottom:8px;font-weight:500;display:flex}
+.dtr-usage-titleLabel{align-items:center;gap:6px;min-width:0;display:inline-flex}
+.dtr-usage-titleLabel svg{flex:none;width:14px;height:14px}
+.dtr-usage-titleValue{font-variant-numeric:tabular-nums}
+.dtr-usage-rule{border-top:.5px solid var(--dsw-alias-border-l2);margin-bottom:10px}
+.dtr-usage-details{color:var(--dsw-alias-label-tertiary);grid-template-columns:minmax(76px,auto) minmax(0,1fr);gap:6px 16px;margin:0;display:grid}
+.dtr-usage-details dt,.dtr-usage-details dd{min-width:0;margin:0}
+.dtr-usage-details dd{color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums;text-align:right}
+.dtr-usage-cost{color:var(--dsw-alias-brand-primary,#4f8cff)}
+.dtr-usage-note{color:var(--dsw-alias-label-tertiary);font-size:11px}
 .dtr-chip{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 8px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.35));background:transparent;color:var(--dsw-alias-label-secondary,#8a8a8a);font:inherit;font-size:11px;line-height:1;cursor:pointer}
 .dtr-chip:hover{color:var(--dsw-alias-label-primary,#e6e6e6);border-color:var(--dsw-alias-border-l1,rgba(160,160,160,.5))}
 .dtr-chip-credits{font-variant-numeric:tabular-nums}
@@ -669,6 +966,19 @@ window.__ModuleLoader__.load({
         label: () => t('title'),
         locale: NS,
       }, props => h(SidebarAction, { ...props, t })))
+
+      // Replacing the shipped `usage` cell: same id, so this lands in that slot
+      // rather than beside it. `chatT` reuses the shell's own strings (labels,
+      // cache-hit phrasing, K/M compaction) so the pill keeps reading exactly
+      // like the one it replaces.
+      const chatT = ctx.locale.bind('chat')
+      const commonT = ctx.locale.bind('common')
+      ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+        name: 'conversation.composer.dock',
+        id: 'usage',
+        order: 1,
+        locale: NS,
+      }, props => h(UsagePill, { ...props, t, chatT, commonT, configForms: ctx.get('configForms') })))
     }
 
     exports.apply = apply
@@ -676,7 +986,7 @@ window.__ModuleLoader__.load({
     exports.name = 'trae-relay-usage'
     // Test seam for scripts/render.mjs: the panel is rendered headlessly with
     // fixture payloads, so the pure presentational parts have to be reachable.
-    exports.__test = { Panel, AccountCard, RangeCard, EndpointCard, RecentCard, formatTokens, formatCredits, formatMoney, formatMs, cacheRate, maskKey }
+    exports.__test = { Panel, AccountCard, RangeCard, EndpointCard, RecentCard, formatTokens, formatCredits, formatMoney, formatMs, cacheRate, maskKey, UsagePill, UsageDialog, pillCost, pillIsPeak, formatTokenCount, formatExactTokens, cacheHitPercent }
     return module.exports
   },
 })
